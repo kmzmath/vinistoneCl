@@ -1,0 +1,491 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Partida — Carta &amp; Lâmina</title>
+  <link rel="stylesheet" href="/static/css/main.css" />
+</head>
+<body>
+  <div class="board-wrap" id="board-root"></div>
+  <div class="log-overlay" id="log-overlay"></div>
+  <div id="overlay-root"></div>
+
+<script>
+const token = localStorage.getItem("auth_token");
+if (!token) window.location.href = "/";
+const params = new URLSearchParams(window.location.search);
+const matchId = params.get("match");
+if (!matchId) window.location.href = "/lobby";
+
+let allCards = {};
+let state = null;
+let myPid = null;
+let waitingForOpp = false;
+let ws = null;
+let mulliganSelections = new Set();
+let targetingMode = null; // { hand_id, valid_targets, source_card }
+let attackingMode = null; // { attacker_id, valid_targets }
+
+async function loadCards() {
+  const r = await fetch("/api/cards");
+  const list = await r.json();
+  for (const c of list) allCards[c.id] = c;
+}
+
+function connect() {
+  const proto = window.location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${proto}://${window.location.host}/ws/match/${matchId}?token=${encodeURIComponent(token)}`);
+  ws.onopen = () => console.log("WS open");
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.type === "joined") {
+      myPid = msg.your_player_id;
+      if (msg.guest_nickname == null) waitingForOpp = true;
+      render();
+    }
+    if (msg.type === "state") {
+      state = msg.state;
+      render();
+    }
+    if (msg.type === "error") {
+      toast(msg.message);
+    }
+    if (msg.type === "opponent_disconnected") {
+      toast("Oponente desconectou");
+    }
+  };
+  ws.onclose = () => {
+    toast("Conexão encerrada");
+  };
+}
+
+function send(action, data = {}) {
+  ws.send(JSON.stringify({ action, ...data }));
+}
+
+function toast(msg) {
+  const t = document.createElement("div");
+  t.className = "toast";
+  t.textContent = msg;
+  document.body.appendChild(t);
+  setTimeout(() => t.remove(), 2400);
+}
+
+// =========== Render ===========
+function render() {
+  const root = document.getElementById("board-root");
+  if (!state) {
+    root.innerHTML = `<div style="margin: auto; text-align: center;">
+      <h2>Aguardando oponente entrar...</h2>
+      <div class="faint">Compartilhe o código da sala para que um amigo entre.</div>
+    </div>`;
+    return;
+  }
+  if (state.phase === "MULLIGAN") {
+    renderMulligan();
+    return;
+  }
+  renderBoard();
+  renderLog();
+  if (state.phase === "ENDED") {
+    renderEndOverlay();
+  }
+}
+
+function renderMulligan() {
+  const root = document.getElementById("board-root");
+  root.innerHTML = "";
+  const overlay = document.createElement("div");
+  overlay.className = "mulligan-overlay";
+  overlay.innerHTML = `
+    <h2>Selecione cartas para descartar</h2>
+    <div class="muted">Clique nas cartas que NÃO quer manter. Elas voltam ao baralho e você compra novas.</div>
+    <div class="mulligan-cards" id="mull-cards"></div>
+    <button class="btn primary" id="mull-confirm">Confirmar</button>
+  `;
+  root.appendChild(overlay);
+
+  const handBox = document.getElementById("mull-cards");
+  for (const c of state.you.hand) {
+    const card = allCards[c.card_id];
+    if (!card) continue;
+    const el = renderCard(card, c.cost_override);
+    el.classList.add("card");
+    if (mulliganSelections.has(c.instance_id)) el.classList.add("selected");
+    el.onclick = () => {
+      if (mulliganSelections.has(c.instance_id)) mulliganSelections.delete(c.instance_id);
+      else mulliganSelections.add(c.instance_id);
+      renderMulligan();
+    };
+    handBox.appendChild(el);
+  }
+
+  document.getElementById("mull-confirm").onclick = () => {
+    send("mulligan", { swap: Array.from(mulliganSelections) });
+    document.getElementById("mull-confirm").disabled = true;
+  };
+}
+
+function renderCard(card, costOverride) {
+  const div = document.createElement("div");
+  div.className = "card " + (card.type === "SPELL" ? "spell" : "minion");
+  const cost = costOverride ?? card.cost ?? 0;
+  div.innerHTML = `
+    <div class="cost">${cost}</div>
+    <div class="name">${card.name}</div>
+    <div class="text">${card.text || ""}</div>
+    <div class="tags">${(card.tags || []).slice(0, 3).map(t => `<span class="tag">${tagShort(t)}</span>`).join("")}</div>
+    ${card.type === "MINION" ? `<div class="footer"><div class="atk">${card.attack ?? 0}</div><div class="hp">${card.health ?? 0}</div></div>` : `<div class="footer" style="height:32px;"></div>`}
+  `;
+  return div;
+}
+
+const TAG_SHORT = {
+  TAUNT: "PROVOCAR", CHARGE: "INVESTIDA", RUSH: "AVANÇO",
+  DIVINE_SHIELD: "ESCUDO", LIFESTEAL: "VAMPIR.", POISONOUS: "VENENO",
+  STEALTH: "FURTIVO", WINDFURY: "FÚRIA", BATTLECRY: "GRITO",
+  DEATHRATTLE: "MORTE", CHOOSE_ONE: "ESCOLHA", COMBO: "COMBO",
+  ECHO: "ECO", FREEZE: "CONGELAR",
+};
+function tagShort(t) { return TAG_SHORT[t] || t.slice(0, 8); }
+
+function renderBoard() {
+  const root = document.getElementById("board-root");
+  root.innerHTML = "";
+
+  const isMyTurn = state.current_player === myPid;
+  const opp = state.opponent;
+  const me = state.you;
+
+  // ===== Oponente strip (cima) =====
+  const oppStrip = document.createElement("div");
+  oppStrip.className = "player-strip opponent";
+
+  // hero opp
+  const oppHero = document.createElement("div");
+  oppHero.className = "hero";
+  if (!isMyTurn) oppHero.classList.add("active");
+  oppHero.innerHTML = `
+    <div class="portrait">${(opp.name || "?").charAt(0).toUpperCase()}</div>
+    <div>
+      <div class="nm">${opp.name}</div>
+      <div class="stats">
+        <span class="hp-num">♥ ${opp.hero_health}</span>
+        ${opp.hero_armor > 0 ? `<span class="armor-num">⛨ ${opp.hero_armor}</span>` : ""}
+      </div>
+    </div>
+  `;
+  oppHero.dataset.targetId = `hero:${opp.player_id}`;
+  oppHero.onclick = () => onTargetClick(`hero:${opp.player_id}`);
+  oppStrip.appendChild(oppHero);
+
+  // mão do oponente (back)
+  const oppHandBox = document.createElement("div");
+  oppHandBox.className = "opponent-hand";
+  for (let i = 0; i < opp.hand_size; i++) {
+    const back = document.createElement("div");
+    back.className = "card-back";
+    oppHandBox.appendChild(back);
+  }
+  oppStrip.appendChild(oppHandBox);
+
+  // mana e deck do oponente
+  const oppRight = document.createElement("div");
+  oppRight.innerHTML = `
+    <div class="mana-text">${opp.mana} / ${opp.max_mana} mana</div>
+    <div class="deck-info" style="justify-content: flex-end;">
+      <span>Mão: <span>${opp.hand_size}</span></span>
+      <span>Baralho: <span>${opp.deck_size}</span></span>
+    </div>
+  `;
+  oppStrip.appendChild(oppRight);
+  root.appendChild(oppStrip);
+
+  // turno indicator
+  const turnInd = document.createElement("div");
+  turnInd.className = "turn-indicator " + (isMyTurn ? "your" : "opp");
+  turnInd.textContent = isMyTurn ? "★ Seu turno ★" : "Aguardando o oponente...";
+  root.appendChild(turnInd);
+
+  // ===== campo =====
+  const battlefield = document.createElement("div");
+  battlefield.className = "battlefield";
+
+  const oppBoard = document.createElement("div");
+  oppBoard.className = "row-board";
+  for (const m of opp.board) oppBoard.appendChild(renderMinion(m, true));
+  battlefield.appendChild(oppBoard);
+
+  const myBoard = document.createElement("div");
+  myBoard.className = "row-board";
+  for (const m of me.board) myBoard.appendChild(renderMinion(m, false));
+  // drop zone for playing minions when targeting drag - simplified: clicking a card plays it
+  battlefield.appendChild(myBoard);
+
+  root.appendChild(battlefield);
+
+  // controls
+  const ctrl = document.createElement("div");
+  ctrl.className = "controls-bar";
+  const endBtn = document.createElement("button");
+  endBtn.className = "btn primary";
+  endBtn.textContent = "Encerrar Turno";
+  endBtn.disabled = !isMyTurn;
+  endBtn.onclick = () => { cancelModes(); send("end_turn"); };
+  ctrl.appendChild(endBtn);
+
+  const concedeBtn = document.createElement("button");
+  concedeBtn.className = "btn small danger";
+  concedeBtn.textContent = "Render-se";
+  concedeBtn.onclick = () => {
+    if (confirm("Tem certeza que deseja se render?")) send("concede");
+  };
+  ctrl.appendChild(concedeBtn);
+  root.appendChild(ctrl);
+
+  // me strip (baixo)
+  const myStrip = document.createElement("div");
+  myStrip.className = "player-strip you";
+
+  // mana visual
+  const manaBox = document.createElement("div");
+  manaBox.innerHTML = `
+    <div class="mana-display">
+      ${renderManaCrystals(me.mana, me.max_mana)}
+    </div>
+    <div class="mana-text">${me.mana} / ${me.max_mana}</div>
+  `;
+  myStrip.appendChild(manaBox);
+
+  // mão
+  const myHand = document.createElement("div");
+  myHand.className = "hand-row";
+  for (const c of me.hand) {
+    const card = allCards[c.card_id];
+    if (!card) continue;
+    const el = renderCard(card, c.cost_override);
+    const cost = c.cost_override ?? card.cost ?? 0;
+    if (!isMyTurn || me.mana < cost) el.classList.add("unaffordable");
+    el.onclick = () => onHandCardClick(c, card);
+    myHand.appendChild(el);
+  }
+  myStrip.appendChild(myHand);
+
+  // hero player
+  const myHero = document.createElement("div");
+  myHero.className = "hero";
+  if (isMyTurn) myHero.classList.add("active");
+  myHero.innerHTML = `
+    <div class="portrait">${(me.name || "?").charAt(0).toUpperCase()}</div>
+    <div>
+      <div class="nm">${me.name}</div>
+      <div class="stats">
+        <span class="hp-num">♥ ${me.hero_health}</span>
+        ${me.hero_armor > 0 ? `<span class="armor-num">⛨ ${me.hero_armor}</span>` : ""}
+      </div>
+      <div class="deck-info">Mão: <span>${me.hand_size}</span> · Baralho: <span>${me.deck_size}</span></div>
+    </div>
+  `;
+  myHero.dataset.targetId = `hero:${me.player_id}`;
+  myHero.onclick = () => onTargetClick(`hero:${me.player_id}`);
+  myStrip.appendChild(myHero);
+
+  root.appendChild(myStrip);
+
+  // overlay de targeting
+  if (targetingMode || attackingMode) {
+    const ov = document.createElement("div");
+    ov.className = "targeting-overlay";
+    document.body.appendChild(ov);
+    setTimeout(() => ov.remove(), 50); // hack: remover overlay no próximo render
+  }
+}
+
+function renderManaCrystals(curr, max) {
+  let html = "";
+  for (let i = 0; i < 10; i++) {
+    let cls = "mana-crystal";
+    if (i >= max) cls += " locked";
+    else if (i >= curr) cls += " spent";
+    html += `<div class="${cls}"></div>`;
+  }
+  return html;
+}
+
+function renderMinion(m, isOpponent) {
+  const div = document.createElement("div");
+  div.className = "minion " + (isOpponent ? "opponent" : "");
+  if (m.tags.includes("TAUNT") && !m.silenced) div.classList.add("taunt");
+  if (m.divine_shield) div.classList.add("divine-shield");
+  if (m.frozen) div.classList.add("frozen");
+  if (m.tags.includes("STEALTH")) div.classList.add("stealth");
+  if (!isOpponent && state.current_player === myPid && canMinionAttack(m)) div.classList.add("can-attack");
+  const card = allCards[m.card_id];
+  div.innerHTML = `
+    <div class="nm">${m.name}</div>
+    <div class="body">${card ? (card.text || "") : ""}</div>
+    <div class="tags" style="position: absolute; top: 2px; right: 2px; flex-direction: column; gap: 1px;">
+      ${m.tags.includes("TAUNT") && !m.silenced ? '<span class="tag">PROV</span>' : ""}
+      ${m.divine_shield ? '<span class="tag">ESC</span>' : ""}
+      ${m.tags.includes("LIFESTEAL") && !m.silenced ? '<span class="tag">VAM</span>' : ""}
+      ${m.tags.includes("POISONOUS") && !m.silenced ? '<span class="tag">VEN</span>' : ""}
+    </div>
+    <div class="footer">
+      <div class="atk">${m.attack}</div>
+      <div class="hp">${m.health}</div>
+    </div>
+  `;
+  div.dataset.minionId = m.instance_id;
+
+  if (isOpponent) {
+    div.onclick = () => onTargetClick(m.instance_id);
+  } else {
+    div.onclick = () => onMyMinionClick(m);
+  }
+  return div;
+}
+
+function canMinionAttack(m) {
+  if (m.frozen || m.cant_attack) return false;
+  if (m.attack <= 0) return false;
+  const max = m.tags.includes("WINDFURY") && !m.silenced ? 2 : 1;
+  if (m.attacks_this_turn >= max) return false;
+  if (m.summoning_sick) {
+    return m.tags.includes("CHARGE") || m.tags.includes("RUSH");
+  }
+  return true;
+}
+
+// ============ Interações ============
+
+function onHandCardClick(handCard, card) {
+  if (state.current_player !== myPid) { toast("Não é seu turno"); return; }
+  const cost = handCard.cost_override ?? card.cost ?? 0;
+  if (state.you.mana < cost) { toast("Mana insuficiente"); return; }
+  if (card.type === "MINION" && state.you.board.length >= 7) { toast("Campo cheio"); return; }
+
+  // detecta se a carta requer alvo (any ON_PLAY effect with target.mode === CHOSEN)
+  const needsTarget = (card.effects || []).some(e =>
+    e.trigger === "ON_PLAY" && e.target && e.target.mode === "CHOSEN"
+  );
+
+  if (needsTarget) {
+    targetingMode = { hand_id: handCard.instance_id, card };
+    toast("Escolha um alvo (ESC para cancelar)");
+    return;
+  }
+
+  send("play_card", { hand_id: handCard.instance_id });
+}
+
+function onMyMinionClick(m) {
+  if (targetingMode) {
+    // estamos selecionando alvo de uma carta — escolhemos esse minion
+    onTargetClick(m.instance_id);
+    return;
+  }
+  if (state.current_player !== myPid) return;
+  if (!canMinionAttack(m)) {
+    if (m.summoning_sick && !m.tags.includes("CHARGE") && !m.tags.includes("RUSH")) {
+      toast("Lacaio com sono de invocação (espere o próximo turno)");
+    } else if (m.frozen) {
+      toast("Lacaio congelado");
+    } else if (m.attacks_this_turn > 0) {
+      toast("Já atacou este turno");
+    }
+    return;
+  }
+  // entra em modo ataque
+  attackingMode = { attacker_id: m.instance_id };
+  toast("Selecione um alvo para atacar");
+}
+
+function onTargetClick(targetId) {
+  if (targetingMode) {
+    send("play_card", { hand_id: targetingMode.hand_id, target: targetId });
+    targetingMode = null;
+    return;
+  }
+  if (attackingMode) {
+    send("attack", { attacker_id: attackingMode.attacker_id, target_id: targetId });
+    attackingMode = null;
+    return;
+  }
+}
+
+function cancelModes() {
+  targetingMode = null;
+  attackingMode = null;
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    cancelModes();
+    render();
+  }
+});
+
+// ============ Log ============
+function renderLog() {
+  const box = document.getElementById("log-overlay");
+  box.innerHTML = "<div style='font-family: Cinzel; color: var(--gold); padding: 4px;'>HISTÓRICO</div>";
+  const events = state.log || [];
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    const div = document.createElement("div");
+    div.className = "log-entry";
+    div.textContent = formatEvent(ev);
+    box.appendChild(div);
+  }
+}
+
+function formatEvent(ev) {
+  switch (ev.type) {
+    case "game_start": return `Início. Joga primeiro: P${ev.first_player}`;
+    case "turn_start": return `--- Turno ${ev.turn} (P${ev.player}) ---`;
+    case "play_card": return `P${ev.player} jogou ${ev.card_name} (${ev.cost})`;
+    case "summon": return `→ Surgiu ${ev.minion?.name || "?"}`;
+    case "attack": return `Ataque: ${ev.attacker} → ${ev.target}`;
+    case "damage": return `${ev.amount} de dano em ${ev.target_kind}`;
+    case "heal": return `+${ev.amount} de cura`;
+    case "death": return `☠ Lacaio morreu`;
+    case "draw": return `P${ev.player} comprou`;
+    case "fatigue": return `P${ev.player} fadiga: ${ev.amount}`;
+    case "discard": return `P${ev.player} descartou`;
+    case "burn": return `P${ev.player} queimou (mão cheia)`;
+    case "divine_shield_break": return `Escudo Divino quebrado`;
+    case "silence": return `Silenciado`;
+    case "concede": return `P${ev.player} se rendeu`;
+    case "game_end": return `=== Fim de jogo. Vencedor: P${ev.winner} ===`;
+    case "unimplemented_action": return `[!] efeito não implementado: ${ev.action}`;
+    default: return JSON.stringify(ev);
+  }
+}
+
+// ============ End overlay ============
+function renderEndOverlay() {
+  const root = document.getElementById("overlay-root");
+  root.innerHTML = "";
+  const win = state.winner;
+  let msg = "Empate";
+  if (win === myPid) msg = "Vitória";
+  else if (win === 1 - myPid) msg = "Derrota";
+  const ov = document.createElement("div");
+  ov.className = "modal-bg";
+  ov.innerHTML = `
+    <div class="modal" style="text-align: center;">
+      <h1 style="font-size: 3rem;">${msg}</h1>
+      <div class="muted">Partida encerrada.</div>
+      <div class="sep"></div>
+      <button class="btn primary" onclick="window.location.href='/lobby'">Voltar ao Saguão</button>
+    </div>
+  `;
+  root.appendChild(ov);
+}
+
+// ============ Init ============
+loadCards().then(connect);
+</script>
+</body>
+</html>
