@@ -7,27 +7,60 @@ Modos de target suportados (subset prático dos usados nas cartas):
 - OPPONENT_PLAYER: o jogador adversário
 - SELF_HERO: herói do dono
 - OPPONENT_HERO: herói adversário
-- ALL_FRIENDLY_MINIONS / ALL_ENEMY_MINIONS / ALL_MINIONS
-- ALL_OTHER_FRIENDLY_MINIONS
+- ALL_FRIENDLY_MINIONS / FRIENDLY_MINIONS / SELF_BOARD
+- ALL_ENEMY_MINIONS / ENEMY_MINIONS
+- ALL_OTHER_FRIENDLY_MINIONS / OTHER_FRIENDLY_MINIONS
+- ALL_MINIONS / ALL_OTHER_MINIONS
 - ALL_CHARACTERS / ALL_ENEMIES
 - RANDOM_ENEMY_MINION / RANDOM_FRIENDLY_MINION / RANDOM_MINION
 - RANDOM_ENEMY_CHARACTER
 - CHOSEN: o usuário deve escolher um alvo (com filtros em "valid")
+- SAME_AS_PREVIOUS_TARGET: reutiliza o último alvo resolvido no mesmo contexto
 - SELF_DECK / SELF_DECK_TOP / OPPONENT_DECK
 - SELF_HAND / OPPONENT_HAND
 """
 from __future__ import annotations
 from typing import Optional
-from .state import GameState, Minion, PlayerState
+from .state import GameState, Minion, PlayerState, CardInHand
 
 
-def is_valid_target(state: GameState, target_desc: dict, candidate, source_owner: int,
-                    source_minion: Optional[Minion] = None) -> bool:
-    """Verifica se um candidato concreto satisfaz o filtro 'valid' do target."""
+def _passes_common_filters(target_desc: dict, candidate, source_owner: int,
+                           source_minion: Optional[Minion] = None) -> bool:
+    """Filtros compartilhados por targets diretos e CHOSEN."""
+    required_tribe = target_desc.get("required_tribe")
+    if required_tribe:
+        if not isinstance(candidate, Minion):
+            return False
+        if required_tribe not in candidate.tribes:
+            return False
+
+    required_tag = target_desc.get("required_tag")
+    if required_tag:
+        if not isinstance(candidate, Minion):
+            return False
+        if not candidate.has_tag(required_tag):
+            return False
+
     valid = target_desc.get("valid") or []
-    if not valid:
-        return True
+    if valid and not _passes_valid_filter(valid, candidate, source_owner, source_minion):
+        return False
 
+    # Oponente não pode direcionar lacaio furtivo via CHOSEN/efeitos direcionados.
+    if isinstance(candidate, Minion):
+        if candidate.owner != source_owner and candidate.has_tag("STEALTH"):
+            return False
+        if candidate.immune:
+            return False
+    elif isinstance(candidate, PlayerState):
+        if candidate.player_id != source_owner and candidate.hero_immune:
+            return False
+
+    return True
+
+
+def _passes_valid_filter(valid: list[str], candidate, source_owner: int,
+                         source_minion: Optional[Minion] = None) -> bool:
+    """Verifica apenas o campo target.valid."""
     if isinstance(candidate, Minion):
         m = candidate
         for v in valid:
@@ -51,96 +84,133 @@ def is_valid_target(state: GameState, target_desc: dict, candidate, source_owner
                 return True
         return False
 
+    if isinstance(candidate, CardInHand):
+        for v in valid:
+            if v in ("CARD", "ANY_CARD"):
+                return True
+        return False
+
     return False
+
+
+def is_valid_target(state: GameState, target_desc: dict, candidate, source_owner: int,
+                    source_minion: Optional[Minion] = None) -> bool:
+    """Verifica se um candidato concreto satisfaz os filtros do target."""
+    return _passes_common_filters(target_desc, candidate, source_owner, source_minion)
+
+
+def _filter_targets(target_desc: dict, targets: list, source_owner: int,
+                    source_minion: Optional[Minion]) -> list:
+    return [
+        t for t in targets
+        if _passes_common_filters(target_desc, t, source_owner, source_minion)
+    ]
 
 
 def resolve_targets(state: GameState, target_desc: dict, source_owner: int,
                     source_minion: Optional[Minion] = None,
-                    chosen_target_id: Optional[str] = None) -> list:
+                    chosen_target_id: Optional[str] = None,
+                    ctx: Optional[dict] = None) -> list:
     """
-    Retorna lista de entidades alvo (Minion ou PlayerState).
+    Retorna lista de entidades alvo.
+
+    Pode retornar Minion, PlayerState ou CardInHand, dependendo do modo.
     Para CHOSEN, usa chosen_target_id que vem do cliente.
+    Para SAME_AS_PREVIOUS_TARGET, usa ctx["previous_targets"].
     """
     if not target_desc:
         return []
+
+    ctx = ctx or {}
     mode = target_desc.get("mode", "")
     me = state.player_at(source_owner)
     foe = state.opponent_of(source_owner)
 
+    targets = None
+
     if mode == "SELF":
-        return [source_minion] if source_minion else []
-    if mode == "SELF_PLAYER":
-        return [me]
-    if mode == "OPPONENT_PLAYER":
-        return [foe]
-    if mode == "SELF_HERO":
-        return [me]
-    if mode == "OPPONENT_HERO":
-        return [foe]
-    if mode == "ALL_FRIENDLY_MINIONS":
-        return list(me.board)
-    if mode == "ALL_OTHER_FRIENDLY_MINIONS":
-        return [m for m in me.board if m is not source_minion]
-    if mode == "ALL_ENEMY_MINIONS":
-        return list(foe.board)
-    if mode == "ALL_MINIONS":
-        return list(me.board) + list(foe.board)
-    if mode == "ALL_OTHER_MINIONS":
-        return [m for m in me.board if m is not source_minion] + list(foe.board)
-    if mode == "ALL_CHARACTERS":
-        return [me, foe] + list(me.board) + list(foe.board)
-    if mode == "ALL_ENEMIES":
-        return [foe] + list(foe.board)
+        targets = [source_minion] if source_minion else []
+    elif mode == "SELF_PLAYER":
+        targets = [me]
+    elif mode == "OPPONENT_PLAYER":
+        targets = [foe]
+    elif mode == "SELF_HERO":
+        targets = [me]
+    elif mode == "OPPONENT_HERO":
+        targets = [foe]
+    elif mode in ("ALL_FRIENDLY_MINIONS", "FRIENDLY_MINIONS", "SELF_BOARD"):
+        targets = list(me.board)
+    elif mode in ("ALL_OTHER_FRIENDLY_MINIONS", "OTHER_FRIENDLY_MINIONS"):
+        targets = [m for m in me.board if m is not source_minion]
+    elif mode in ("ALL_ENEMY_MINIONS", "ENEMY_MINIONS"):
+        targets = list(foe.board)
+    elif mode == "ALL_MINIONS":
+        targets = list(me.board) + list(foe.board)
+    elif mode == "ALL_OTHER_MINIONS":
+        targets = [m for m in me.board if m is not source_minion] + list(foe.board)
+    elif mode == "ALL_CHARACTERS":
+        targets = [me, foe] + list(me.board) + list(foe.board)
+    elif mode == "ALL_ENEMIES":
+        targets = [foe] + list(foe.board)
+    elif mode == "SELF_HAND":
+        targets = list(me.hand)
+    elif mode == "OPPONENT_HAND":
+        targets = list(foe.hand)
+    elif mode in ("SELF_DECK", "SELF_DECK_TOP"):
+        # Handlers de deck precisam do PlayerState para manipular a lista de card_ids.
+        targets = [me]
+    elif mode == "OPPONENT_DECK":
+        targets = [foe]
+    elif mode == "SAME_AS_PREVIOUS_TARGET":
+        targets = list(ctx.get("previous_targets") or [])
+
+    if targets is not None:
+        return _filter_targets(target_desc, targets, source_owner, source_minion)
 
     if mode == "RANDOM_ENEMY_MINION":
-        if foe.board:
-            return [state.rng.choice(foe.board)]
-        return []
+        pool = _filter_targets(target_desc, list(foe.board), source_owner, source_minion)
+        return [state.rng.choice(pool)] if pool else []
     if mode == "RANDOM_FRIENDLY_MINION":
         pool = [m for m in me.board if m is not source_minion]
-        if pool:
-            return [state.rng.choice(pool)]
-        return []
+        pool = _filter_targets(target_desc, pool, source_owner, source_minion)
+        return [state.rng.choice(pool)] if pool else []
     if mode == "RANDOM_MINION":
-        pool = state.all_minions()
-        if pool:
-            return [state.rng.choice(pool)]
-        return []
+        pool = _filter_targets(target_desc, state.all_minions(), source_owner, source_minion)
+        return [state.rng.choice(pool)] if pool else []
     if mode == "RANDOM_ENEMY_CHARACTER":
-        pool = [foe] + list(foe.board)
+        pool = _filter_targets(target_desc, [foe] + list(foe.board), source_owner, source_minion)
         return [state.rng.choice(pool)] if pool else []
 
     if mode == "CHOSEN":
         if chosen_target_id is None:
             return []
-        # busca lacaio
+
         found = state.find_minion(chosen_target_id)
         if found:
             m, _ = found
-            if is_valid_target(state, target_desc, m, source_owner, source_minion):
-                return [m]
-            return []
-        # busca herói
+            return [m] if is_valid_target(state, target_desc, m, source_owner, source_minion) else []
+
         if chosen_target_id == f"hero:{me.player_id}":
             return [me] if is_valid_target(state, target_desc, me, source_owner, source_minion) else []
         if chosen_target_id == f"hero:{foe.player_id}":
             return [foe] if is_valid_target(state, target_desc, foe, source_owner, source_minion) else []
         return []
 
-    # Não tratados aqui: SELF_DECK, SELF_HAND etc são tratados pelas próprias actions
     return []
 
 
 def needs_chosen_target(card: dict) -> Optional[dict]:
     """Se a carta requer escolha de alvo ao ser jogada, retorna o target_desc.
-    Caso contrário, None."""
+    Caso contrário, None.
+    """
     for eff in card.get("effects") or []:
         if eff.get("trigger") != "ON_PLAY":
             continue
         tgt = eff.get("target") or {}
         if tgt.get("mode") == "CHOSEN":
             return tgt
-        # CONDITIONAL_EFFECTS pode ter target chosen aninhado, mas por simplicidade tratamos depois
+        # CONDITIONAL_EFFECTS/SEQUENCE/CHOOSE_ONE podem ter CHOSEN aninhado,
+        # mas isso exige UI específica de múltiplos alvos/escolhas e fica fora deste lote.
     return None
 
 
@@ -169,17 +239,4 @@ def has_valid_chosen_target(state: GameState, target_desc: dict, source_owner: i
         elif v == "OTHER_FRIENDLY_MINION":
             candidates.extend(me.board)
 
-    # Filtra alvos protegidos por STEALTH (opp), IMMUNE etc
-    out = []
-    for c in candidates:
-        if isinstance(c, Minion):
-            if c.owner != source_owner and c.has_tag("STEALTH"):
-                continue
-            if c.immune:
-                continue
-        elif isinstance(c, PlayerState):
-            if c.player_id != source_owner and c.hero_immune:
-                continue
-        out.append(c)
-
-    return len(out) > 0
+    return any(is_valid_target(state, target_desc, c, source_owner) for c in candidates)
