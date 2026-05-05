@@ -167,12 +167,16 @@ def play_card(state: GameState, player_id: int, hand_instance_id: str,
     # valida alvo se necessário
     chosen_desc = targeting.needs_chosen_target(card)
     if chosen_desc is not None:
-        # verifica se há alvos válidos antes de exigir escolha
+        # Se NÃO existem alvos válidos, a carta é jogada sem alvo:
+        # o efeito de targeting vira no-op, mas o restante (entrar em campo,
+        # gastar mana) acontece normalmente. Isso evita que cartas com efeito
+        # condicional fiquem travadas na mão por falta de alvo.
         if not targeting.has_valid_chosen_target(state, chosen_desc, player_id):
-            # se a carta exige alvo mas não há nenhum, em Hearthstone normalmente pode jogar sem alvo
-            # se for spell sem alvos, geralmente é ilegal. Aqui simplificamos: spell sem alvo válido -> ilegal
-            if card.get("type") == "SPELL":
-                return False, "Não há alvos válidos"
+            chosen_target = None  # força no-op no resolver
+            state.log_event({
+                "type": "no_targets_available",
+                "card_name": card.get("name"),
+            })
         else:
             if chosen_target is None:
                 return False, "Esta carta exige um alvo"

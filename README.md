@@ -127,7 +127,58 @@ Ou descomente os blocos no `render.yaml` que já preparei pra isso.
 | `SESSION_SECRET` | gerado | Salt extra dos tokens de sessão |
 | `DATABASE_URL` | `sqlite:///./cardgame.db` | Conexão SQLAlchemy |
 
-## Como o jogo funciona
+## Imagens das cartas e dos heróis
+
+Coloque as imagens em duas pastas:
+
+- `static/cards/{card_id}.png` (ou `.jpg`, `.webp`) — imagem da carta. O
+  `card_id` é o `id` da carta no `game/data/cards.json` (ex.: `vini_zumbi.png`).
+  No campo, o lacaio mostra essa imagem dentro de um anel redondo estilo
+  Hearthstone. Na mão, ela aparece no topo da carta.
+- `static/heroes/{username}.png` — avatar do herói/jogador. O `username` é o
+  nickname em minúsculas (ex.: `lucas.png` para o jogador "Lucas").
+
+**Não é preciso ter as 240 imagens prontas** — adicione aos poucos. Quando uma
+imagem está ausente, o cliente mostra automaticamente um fallback colorido com
+a inicial do nome dentro do anel. O servidor expõe `GET /api/card-images` que
+lista exatamente quais arquivos existem, então não há requests 404 no console.
+
+### Resolução recomendada
+
+- **Cartas:** 512×512px (ou maior), formato PNG ou WebP. A imagem é cortada num
+  círculo no campo de batalha, então deixe o sujeito centralizado.
+- **Heróis:** mesmo formato, 512×512px ou maior.
+
+## Indicadores visuais de keyword
+
+No campo, os lacaios mostram suas habilidades de forma visual, sem texto:
+
+| Keyword | Indicador |
+|---|---|
+| **Provocar** | Anel prata grosso pontilhado girando ao redor |
+| **Escudo Divino** | Brilho dourado pulsante no anel |
+| **Furtividade** | Anel pontilhado com névoa cobrindo o lacaio |
+| **Congelado** | Anel azul gélido |
+| **Pode atacar** | Anel verde brilhante pulsante |
+| **Último Suspiro** | Selo dourado com ✠ no canto |
+| **Roubo de Vida** | Selo vermelho com ♥ |
+| **Veneno** | Selo verde com ☠ |
+| **Fúria dos Ventos** | Selo azul com ≫ |
+
+Passar o mouse sobre o lacaio mostra o nome, o texto da carta e a lista de
+keywords ativas em tooltip.
+
+## Animações em combate
+
+- **Atacando**: o lacaio "salta" em direção ao alvo e volta para a posição
+- **Recebendo dano**: tremor com flash branco/vermelho + número flutuante (`-N`)
+  em vermelho
+- **Curando**: número flutuante (`+N`) em verde
+- **Escudo Divino quebrado**: símbolo `✦` flutuando em dourado
+- **Lacaio morrendo**: encolhe e desaparece com leve rotação
+- **Lacaio entrando em campo**: cresce de zero com rotação de boas-vindas
+
+
 
 ### Regras implementadas
 

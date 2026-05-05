@@ -10,6 +10,7 @@
   <div class="board-wrap" id="board-root"></div>
   <div class="log-overlay" id="log-overlay"></div>
   <div id="overlay-root"></div>
+  <div id="fx-layer" style="position: fixed; inset: 0; pointer-events: none; z-index: 20;"></div>
 
 <script>
 const token = localStorage.getItem("auth_token");
@@ -19,45 +20,55 @@ const matchId = params.get("match");
 if (!matchId) window.location.href = "/lobby";
 
 let allCards = {};
+let cardImages = {};   // card_id -> url
+let heroImages = {};   // username (lower) -> url
 let state = null;
+let prevState = null;  // pra detectar deltas e animar
 let myPid = null;
-let waitingForOpp = false;
 let ws = null;
 let mulliganSelections = new Set();
-let targetingMode = null; // { hand_id, valid_targets, source_card }
-let attackingMode = null; // { attacker_id, valid_targets }
+let targetingMode = null;  // { hand_id, card }
+let attackingMode = null;  // { attacker_id }
+let mousePos = { x: 0, y: 0 };
 
+// =========== Network ===========
 async function loadCards() {
   const r = await fetch("/api/cards");
   const list = await r.json();
   for (const c of list) allCards[c.id] = c;
 }
+async function loadCardImages() {
+  try {
+    const r = await fetch("/api/card-images");
+    const data = await r.json();
+    cardImages = data.cards || {};
+    heroImages = data.heroes || {};
+  } catch (e) {
+    console.warn("Não foi possível carregar lista de imagens:", e);
+  }
+}
 
 function connect() {
   const proto = window.location.protocol === "https:" ? "wss" : "ws";
   ws = new WebSocket(`${proto}://${window.location.host}/ws/match/${matchId}?token=${encodeURIComponent(token)}`);
-  ws.onopen = () => console.log("WS open");
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
     if (msg.type === "joined") {
       myPid = msg.your_player_id;
-      if (msg.guest_nickname == null) waitingForOpp = true;
       render();
     }
     if (msg.type === "state") {
-      state = msg.state;
+      const newState = msg.state;
+      // Detecta mudanças e dispara animações ANTES de atualizar prevState
+      if (state) animateFromDelta(state, newState);
+      prevState = state;
+      state = newState;
       render();
     }
-    if (msg.type === "error") {
-      toast(msg.message);
-    }
-    if (msg.type === "opponent_disconnected") {
-      toast("Oponente desconectou");
-    }
+    if (msg.type === "error") toast(msg.message || msg.msg);
+    if (msg.type === "opponent_disconnected") toast("Oponente desconectou");
   };
-  ws.onclose = () => {
-    toast("Conexão encerrada");
-  };
+  ws.onclose = () => toast("Conexão encerrada");
 }
 
 function send(action, data = {}) {
@@ -72,7 +83,7 @@ function toast(msg) {
   setTimeout(() => t.remove(), 2400);
 }
 
-// =========== Render ===========
+// =========== Render principal ===========
 function render() {
   const root = document.getElementById("board-root");
   if (!state) {
@@ -82,15 +93,10 @@ function render() {
     </div>`;
     return;
   }
-  if (state.phase === "MULLIGAN") {
-    renderMulligan();
-    return;
-  }
+  if (state.phase === "MULLIGAN") { renderMulligan(); return; }
   renderBoard();
   renderLog();
-  if (state.phase === "ENDED") {
-    renderEndOverlay();
-  }
+  if (state.phase === "ENDED") renderEndOverlay();
 }
 
 function renderMulligan() {
@@ -111,7 +117,6 @@ function renderMulligan() {
     const card = allCards[c.card_id];
     if (!card) continue;
     const el = renderCard(card, c.cost_override);
-    el.classList.add("card");
     if (mulliganSelections.has(c.instance_id)) el.classList.add("selected");
     el.onclick = () => {
       if (mulliganSelections.has(c.instance_id)) mulliganSelections.delete(c.instance_id);
@@ -120,23 +125,31 @@ function renderMulligan() {
     };
     handBox.appendChild(el);
   }
-
   document.getElementById("mull-confirm").onclick = () => {
     send("mulligan", { swap: Array.from(mulliganSelections) });
     document.getElementById("mull-confirm").disabled = true;
   };
 }
 
+// ====== CARD na mão ======
 function renderCard(card, costOverride) {
   const div = document.createElement("div");
   div.className = "card " + (card.type === "SPELL" ? "spell" : "minion");
   const cost = costOverride ?? card.cost ?? 0;
+  const hasImg = !!cardImages[card.id];
+  const artStyle = hasImg
+    ? `background-image: url('${cardImages[card.id]}'); background-size: cover; background-position: center;`
+    : "";
+  const artLabel = hasImg ? "" : (card.name || "?").charAt(0);
   div.innerHTML = `
     <div class="cost">${cost}</div>
+    <div class="card-art" style="${artStyle}">${artLabel}</div>
     <div class="name">${card.name}</div>
     <div class="text">${card.text || ""}</div>
     <div class="tags">${(card.tags || []).slice(0, 3).map(t => `<span class="tag">${tagShort(t)}</span>`).join("")}</div>
-    ${card.type === "MINION" ? `<div class="footer"><div class="atk">${card.attack ?? 0}</div><div class="hp">${card.health ?? 0}</div></div>` : `<div class="footer" style="height:32px;"></div>`}
+    ${card.type === "MINION"
+      ? `<div class="footer"><div class="atk">${card.attack ?? 0}</div><div class="hp">${card.health ?? 0}</div></div>`
+      : `<div class="footer" style="height:32px;"></div>`}
   `;
   return div;
 }
@@ -150,6 +163,27 @@ const TAG_SHORT = {
 };
 function tagShort(t) { return TAG_SHORT[t] || t.slice(0, 8); }
 
+// Símbolos curtos pros selos no minion (1-2 letras)
+const KW_SYMBOL = {
+  TAUNT: "P",         // Provocar
+  DIVINE_SHIELD: "✦",  // Escudo Divino
+  LIFESTEAL: "♥",      // Vampirismo
+  POISONOUS: "☠",      // Veneno
+  STEALTH: "◯",        // Furtivo
+  WINDFURY: "≫",       // Fúria
+  DEATHRATTLE: "✠",    // Último suspiro
+};
+const KW_NAME = {
+  TAUNT: "Provocar",
+  DIVINE_SHIELD: "Escudo Divino",
+  LIFESTEAL: "Roubo de Vida",
+  POISONOUS: "Veneno",
+  STEALTH: "Furtividade",
+  WINDFURY: "Fúria dos Ventos",
+  DEATHRATTLE: "Último Suspiro",
+};
+
+// ====== Tabuleiro ======
 function renderBoard() {
   const root = document.getElementById("board-root");
   root.innerHTML = "";
@@ -158,29 +192,32 @@ function renderBoard() {
   const opp = state.opponent;
   const me = state.you;
 
-  // ===== Oponente strip (cima) =====
+  // ===== Strip do oponente (cima) =====
   const oppStrip = document.createElement("div");
   oppStrip.className = "player-strip opponent";
 
-  // hero opp
-  const oppHero = document.createElement("div");
-  oppHero.className = "hero";
-  if (!isMyTurn) oppHero.classList.add("active");
-  oppHero.innerHTML = `
-    <div class="portrait">${(opp.name || "?").charAt(0).toUpperCase()}</div>
-    <div>
-      <div class="nm">${opp.name}</div>
-      <div class="stats">
-        <span class="hp-num">♥ ${opp.hero_health}</span>
-        ${opp.hero_armor > 0 ? `<span class="armor-num">⛨ ${opp.hero_armor}</span>` : ""}
-      </div>
-    </div>
+  // esquerda: deck info
+  const oppLeft = document.createElement("div");
+  oppLeft.className = "left-info";
+  oppLeft.innerHTML = `
+    <div class="deck-info">Mão: <span>${opp.hand_size}</span> · Baralho: <span>${opp.deck_size}</span></div>
   `;
-  oppHero.dataset.targetId = `hero:${opp.player_id}`;
-  oppHero.onclick = () => onTargetClick(`hero:${opp.player_id}`);
-  oppStrip.appendChild(oppHero);
+  oppStrip.appendChild(oppLeft);
 
-  // mão do oponente (back)
+  // centro: hero portrait
+  oppStrip.appendChild(renderHero(opp, !isMyTurn, true));
+
+  // direita: mana
+  const oppRight = document.createElement("div");
+  oppRight.className = "right-info";
+  oppRight.innerHTML = `
+    <div class="mana-text">${opp.mana} / ${opp.max_mana}</div>
+    <div class="mana-display">${renderManaCrystals(opp.mana, opp.max_mana)}</div>
+  `;
+  oppStrip.appendChild(oppRight);
+  root.appendChild(oppStrip);
+
+  // mão do oponente (back das cartas)
   const oppHandBox = document.createElement("div");
   oppHandBox.className = "opponent-hand";
   for (let i = 0; i < opp.hand_size; i++) {
@@ -188,77 +225,31 @@ function renderBoard() {
     back.className = "card-back";
     oppHandBox.appendChild(back);
   }
-  oppStrip.appendChild(oppHandBox);
+  root.appendChild(oppHandBox);
 
-  // mana e deck do oponente
-  const oppRight = document.createElement("div");
-  oppRight.innerHTML = `
-    <div class="mana-text">${opp.mana} / ${opp.max_mana} mana</div>
-    <div class="deck-info" style="justify-content: flex-end;">
-      <span>Mão: <span>${opp.hand_size}</span></span>
-      <span>Baralho: <span>${opp.deck_size}</span></span>
-    </div>
-  `;
-  oppStrip.appendChild(oppRight);
-  root.appendChild(oppStrip);
-
-  // turno indicator
+  // turno
   const turnInd = document.createElement("div");
   turnInd.className = "turn-indicator " + (isMyTurn ? "your" : "opp");
   turnInd.textContent = isMyTurn ? "★ Seu turno ★" : "Aguardando o oponente...";
   root.appendChild(turnInd);
 
-  // ===== campo =====
+  // ===== Campo =====
   const battlefield = document.createElement("div");
   battlefield.className = "battlefield";
 
   const oppBoard = document.createElement("div");
-  oppBoard.className = "row-board";
+  oppBoard.className = "row-board opp";
   for (const m of opp.board) oppBoard.appendChild(renderMinion(m, true));
   battlefield.appendChild(oppBoard);
 
   const myBoard = document.createElement("div");
-  myBoard.className = "row-board";
+  myBoard.className = "row-board you";
   for (const m of me.board) myBoard.appendChild(renderMinion(m, false));
-  // drop zone for playing minions when targeting drag - simplified: clicking a card plays it
   battlefield.appendChild(myBoard);
-
   root.appendChild(battlefield);
 
-  // controls
-  const ctrl = document.createElement("div");
-  ctrl.className = "controls-bar";
-  const endBtn = document.createElement("button");
-  endBtn.className = "btn primary";
-  endBtn.textContent = "Encerrar Turno";
-  endBtn.disabled = !isMyTurn;
-  endBtn.onclick = () => { cancelModes(); send("end_turn"); };
-  ctrl.appendChild(endBtn);
-
-  const concedeBtn = document.createElement("button");
-  concedeBtn.className = "btn small danger";
-  concedeBtn.textContent = "Render-se";
-  concedeBtn.onclick = () => {
-    if (confirm("Tem certeza que deseja se render?")) send("concede");
-  };
-  ctrl.appendChild(concedeBtn);
-  root.appendChild(ctrl);
-
-  // me strip (baixo)
-  const myStrip = document.createElement("div");
-  myStrip.className = "player-strip you";
-
-  // mana visual
-  const manaBox = document.createElement("div");
-  manaBox.innerHTML = `
-    <div class="mana-display">
-      ${renderManaCrystals(me.mana, me.max_mana)}
-    </div>
-    <div class="mana-text">${me.mana} / ${me.max_mana}</div>
-  `;
-  myStrip.appendChild(manaBox);
-
-  // mão
+  // ===== Strip do jogador (baixo) =====
+  // mão do jogador entra antes do strip pra ficar acima do hero
   const myHand = document.createElement("div");
   myHand.className = "hand-row";
   for (const c of me.hand) {
@@ -267,39 +258,78 @@ function renderBoard() {
     const el = renderCard(card, c.cost_override);
     const cost = c.cost_override ?? card.cost ?? 0;
     if (!isMyTurn || me.mana < cost) el.classList.add("unaffordable");
+    else el.classList.add("playable");
     el.onclick = () => onHandCardClick(c, card);
     myHand.appendChild(el);
   }
-  myStrip.appendChild(myHand);
+  root.appendChild(myHand);
 
-  // hero player
-  const myHero = document.createElement("div");
-  myHero.className = "hero";
-  if (isMyTurn) myHero.classList.add("active");
-  myHero.innerHTML = `
-    <div class="portrait">${(me.name || "?").charAt(0).toUpperCase()}</div>
-    <div>
-      <div class="nm">${me.name}</div>
-      <div class="stats">
-        <span class="hp-num">♥ ${me.hero_health}</span>
-        ${me.hero_armor > 0 ? `<span class="armor-num">⛨ ${me.hero_armor}</span>` : ""}
-      </div>
-      <div class="deck-info">Mão: <span>${me.hand_size}</span> · Baralho: <span>${me.deck_size}</span></div>
-    </div>
+  const myStrip = document.createElement("div");
+  myStrip.className = "player-strip you";
+
+  const myLeft = document.createElement("div");
+  myLeft.className = "left-info";
+  myLeft.innerHTML = `
+    <div class="deck-info">Mão: <span>${me.hand_size}</span> · Baralho: <span>${me.deck_size}</span></div>
   `;
-  myHero.dataset.targetId = `hero:${me.player_id}`;
-  myHero.onclick = () => onTargetClick(`hero:${me.player_id}`);
-  myStrip.appendChild(myHero);
+  myStrip.appendChild(myLeft);
+
+  myStrip.appendChild(renderHero(me, isMyTurn, false));
+
+  const myRight = document.createElement("div");
+  myRight.className = "right-info";
+  myRight.innerHTML = `
+    <div class="mana-text">${me.mana} / ${me.max_mana}</div>
+    <div class="mana-display">${renderManaCrystals(me.mana, me.max_mana)}</div>
+  `;
+  myStrip.appendChild(myRight);
 
   root.appendChild(myStrip);
 
-  // overlay de targeting
+  // controles laterais
+  const ctrl = document.createElement("div");
+  ctrl.className = "controls-bar";
+  const endBtn = document.createElement("button");
+  endBtn.className = "btn primary";
+  endBtn.textContent = "Encerrar Turno";
+  endBtn.disabled = !isMyTurn;
+  endBtn.onclick = () => { cancelModes(); send("end_turn"); };
+  ctrl.appendChild(endBtn);
+  const concBtn = document.createElement("button");
+  concBtn.className = "btn small danger";
+  concBtn.textContent = "Render-se";
+  concBtn.onclick = () => { if (confirm("Tem certeza que deseja se render?")) send("concede"); };
+  ctrl.appendChild(concBtn);
+  root.appendChild(ctrl);
+
+  // se estamos selecionando alvo, marca os elementos válidos
   if (targetingMode || attackingMode) {
-    const ov = document.createElement("div");
-    ov.className = "targeting-overlay";
-    document.body.appendChild(ov);
-    setTimeout(() => ov.remove(), 50); // hack: remover overlay no próximo render
+    decorateTargetCandidates();
   }
+}
+
+function renderHero(player, isActive, isOpponent) {
+  const div = document.createElement("div");
+  div.className = "hero" + (isActive ? " active" : "") + (isOpponent ? " opponent" : "");
+  div.dataset.targetId = `hero:${player.player_id}`;
+  div.dataset.heroOwner = player.player_id;
+
+  const key = (player.name || "").toLowerCase();
+  const heroImg = heroImages[key];
+  const initial = (player.name || "?").charAt(0).toUpperCase();
+  const portraitStyle = heroImg ? `background-image: url('${heroImg}');` : "";
+  const portraitContent = heroImg ? "" : initial;
+
+  div.innerHTML = `
+    <div class="portrait-wrap">
+      <div class="portrait" style="${portraitStyle}">${portraitContent}</div>
+      ${player.hero_armor > 0 ? `<div class="armor-badge">${player.hero_armor}</div>` : ""}
+      <div class="hp-badge">${player.hero_health}</div>
+    </div>
+    <div class="nm">${player.name}</div>
+  `;
+  div.onclick = () => onTargetClick(`hero:${player.player_id}`);
+  return div;
 }
 
 function renderManaCrystals(curr, max) {
@@ -313,30 +343,58 @@ function renderManaCrystals(curr, max) {
   return html;
 }
 
+// ====== MINION (redondo, com foto) ======
 function renderMinion(m, isOpponent) {
   const div = document.createElement("div");
-  div.className = "minion " + (isOpponent ? "opponent" : "");
+  div.className = "minion" + (isOpponent ? " opponent" : "");
+  div.dataset.minionId = m.instance_id;
+  div.dataset.owner = isOpponent ? "opp" : "me";
+
+  // tags / estados visuais
   if (m.tags.includes("TAUNT") && !m.silenced) div.classList.add("taunt");
   if (m.divine_shield) div.classList.add("divine-shield");
   if (m.frozen) div.classList.add("frozen");
-  if (m.tags.includes("STEALTH")) div.classList.add("stealth");
-  if (!isOpponent && state.current_player === myPid && canMinionAttack(m)) div.classList.add("can-attack");
-  const card = allCards[m.card_id];
+  if (m.tags.includes("STEALTH") && !m.silenced) div.classList.add("stealth");
+  // Verde "pode atacar" só quando É a minha vez E o lacaio é meu E pode atacar
+  if (!isOpponent && state.current_player === myPid && m.can_attack) {
+    div.classList.add("can-attack");
+  }
+
+  // dados pra animar
+  const card = allCards[m.card_id] || {};
+  const hasImg = !!cardImages[m.card_id];
+  const portraitStyle = hasImg
+    ? `background-image: url('${cardImages[m.card_id]}');`
+    : "";
+  const initial = hasImg ? "" : `<span class="initial">${(m.name || "?").charAt(0)}</span>`;
+
+  // keywords visíveis (apenas as ativas, pra mostrar selos pequenos)
+  const visibleKws = (m.keywords || []).filter(k => KW_SYMBOL[k]);
+  // taunt e divine shield já têm anel especial — evita poluir colocando selo
+  const sealKws = visibleKws.filter(k =>
+    !(k === "TAUNT") && !(k === "DIVINE_SHIELD") && !(k === "STEALTH"));
+
+  const atkChanged = m.attack > (card.attack ?? 0) ? "buffed" : "";
+  const hpChanged =
+    m.health < m.max_health ? "damaged" :
+    m.max_health > (card.health ?? 0) ? "buffed" : "";
+
   div.innerHTML = `
-    <div class="nm">${m.name}</div>
-    <div class="body">${card ? (card.text || "") : ""}</div>
-    <div class="tags" style="position: absolute; top: 2px; right: 2px; flex-direction: column; gap: 1px;">
-      ${m.tags.includes("TAUNT") && !m.silenced ? '<span class="tag">PROV</span>' : ""}
-      ${m.divine_shield ? '<span class="tag">ESC</span>' : ""}
-      ${m.tags.includes("LIFESTEAL") && !m.silenced ? '<span class="tag">VAM</span>' : ""}
-      ${m.tags.includes("POISONOUS") && !m.silenced ? '<span class="tag">VEN</span>' : ""}
-    </div>
-    <div class="footer">
-      <div class="atk">${m.attack}</div>
-      <div class="hp">${m.health}</div>
+    <div class="portrait-ring" style="${portraitStyle}">${initial}</div>
+    <div class="atk-badge ${atkChanged}">${m.attack}</div>
+    <div class="hp-badge ${hpChanged}">${m.health}</div>
+    <div class="nameplate">${m.name}</div>
+    ${sealKws.length ? `<div class="keyword-icons">
+      ${sealKws.map(k => `<div class="kw-icon" data-kw="${k}" title="${KW_NAME[k] || k}">${KW_SYMBOL[k]}</div>`).join("")}
+    </div>` : ""}
+    <div class="tooltip">
+      <strong>${m.name}</strong>
+      ${card.text ? `<div style="margin-top:4px;">${card.text}</div>` : ""}
+      ${visibleKws.length ? `<div style="margin-top:4px; color: var(--gold); font-size: 0.7rem; letter-spacing: 0.05em;">
+        ${visibleKws.map(k => KW_NAME[k] || k).join(" · ")}
+      </div>` : ""}
     </div>
   `;
-  div.dataset.minionId = m.instance_id;
 
   if (isOpponent) {
     div.onclick = () => onTargetClick(m.instance_id);
@@ -346,49 +404,97 @@ function renderMinion(m, isOpponent) {
   return div;
 }
 
-function canMinionAttack(m) {
-  if (m.frozen || m.cant_attack) return false;
-  if (m.attack <= 0) return false;
-  const max = m.tags.includes("WINDFURY") && !m.silenced ? 2 : 1;
-  if (m.attacks_this_turn >= max) return false;
-  if (m.summoning_sick) {
-    return m.tags.includes("CHARGE") || m.tags.includes("RUSH");
+// ============ Detecção de candidatos a alvo ============
+function decorateTargetCandidates() {
+  // marca apenas alvos válidos (escolha de feitiço/battlecry, ou ataque)
+  document.querySelectorAll(".minion, .hero").forEach(el => {
+    el.classList.remove("targeting-active");
+  });
+  if (targetingMode) {
+    // um clique no próprio lacaio amigo já é tratado em onMyMinionClick
+    document.querySelectorAll(".minion, .hero").forEach(el => el.classList.add("targeting-active"));
   }
-  return true;
+  if (attackingMode) {
+    // valid targets: lacaios oponentes e (se nenhum taunt) o herói
+    const oppHasTaunt = state.opponent.board.some(m => (m.keywords || []).includes("TAUNT"));
+    document.querySelectorAll(".minion[data-owner='opp']").forEach(el => {
+      const id = el.dataset.minionId;
+      const m = state.opponent.board.find(x => x.instance_id === id);
+      if (!m) return;
+      if (oppHasTaunt) {
+        if ((m.keywords || []).includes("TAUNT")) el.classList.add("targeting-active");
+      } else {
+        el.classList.add("targeting-active");
+      }
+    });
+    if (!oppHasTaunt) {
+      const oppHero = document.querySelector(`.hero[data-hero-owner='${state.opponent.player_id}']`);
+      if (oppHero) oppHero.classList.add("targeting-active");
+    }
+  }
 }
 
 // ============ Interações ============
-
 function onHandCardClick(handCard, card) {
   if (state.current_player !== myPid) { toast("Não é seu turno"); return; }
   const cost = handCard.cost_override ?? card.cost ?? 0;
   if (state.you.mana < cost) { toast("Mana insuficiente"); return; }
   if (card.type === "MINION" && state.you.board.length >= 7) { toast("Campo cheio"); return; }
 
-  // detecta se a carta requer alvo (any ON_PLAY effect with target.mode === CHOSEN)
-  const needsTarget = (card.effects || []).some(e =>
+  // Detecta se a carta requer alvo (ON_PLAY com target.mode CHOSEN)
+  // E se EXISTE alvo válido — se não há, o backend joga sem alvo automaticamente
+  const chosenEffect = (card.effects || []).find(e =>
     e.trigger === "ON_PLAY" && e.target && e.target.mode === "CHOSEN"
   );
 
-  if (needsTarget) {
+  if (chosenEffect && hasValidChosenTarget(chosenEffect.target)) {
     targetingMode = { hand_id: handCard.instance_id, card };
     toast("Escolha um alvo (ESC para cancelar)");
+    render();
     return;
   }
 
+  // ou não precisa de alvo, ou não há alvo válido (backend trata como no-op)
   send("play_card", { hand_id: handCard.instance_id });
+}
+
+// Replica leve da lógica do backend pra o cliente decidir se pede alvo.
+// Mantém o jogo fluido — sem isso, qualquer carta com 'CHOSEN' pediria alvo
+// mesmo quando ele não existe.
+function hasValidChosenTarget(targetDesc) {
+  const valid = targetDesc.valid || [];
+  const me = state.you;
+  const opp = state.opponent;
+  let candidates = [];
+  for (const v of valid) {
+    if (v === "FRIENDLY_MINION") candidates.push(...me.board);
+    else if (v === "ENEMY_MINION") candidates.push(...opp.board);
+    else if (v === "ANY_MINION") candidates.push(...me.board, ...opp.board);
+    else if (v === "FRIENDLY_HERO") candidates.push("me");
+    else if (v === "ENEMY_HERO") candidates.push("opp");
+    else if (v === "ANY_HERO") candidates.push("me", "opp");
+    else if (v === "OTHER_FRIENDLY_MINION") candidates.push(...me.board);
+  }
+  // filtra stealth/immune
+  candidates = candidates.filter(c => {
+    if (typeof c === "string") return true;
+    if (c.owner !== myPid && (c.keywords || []).includes("STEALTH")) return false;
+    if (c.immune) return false;
+    return true;
+  });
+  if (!valid.length) return true;
+  return candidates.length > 0;
 }
 
 function onMyMinionClick(m) {
   if (targetingMode) {
-    // estamos selecionando alvo de uma carta — escolhemos esse minion
     onTargetClick(m.instance_id);
     return;
   }
   if (state.current_player !== myPid) return;
-  if (!canMinionAttack(m)) {
+  if (!m.can_attack) {
     if (m.summoning_sick && !m.tags.includes("CHARGE") && !m.tags.includes("RUSH")) {
-      toast("Lacaio com sono de invocação (espere o próximo turno)");
+      toast("Lacaio com sono de invocação");
     } else if (m.frozen) {
       toast("Lacaio congelado");
     } else if (m.attacks_this_turn > 0) {
@@ -396,9 +502,9 @@ function onMyMinionClick(m) {
     }
     return;
   }
-  // entra em modo ataque
   attackingMode = { attacker_id: m.instance_id };
   toast("Selecione um alvo para atacar");
+  render();
 }
 
 function onTargetClick(targetId) {
@@ -417,6 +523,7 @@ function onTargetClick(targetId) {
 function cancelModes() {
   targetingMode = null;
   attackingMode = null;
+  removeAimLine();
 }
 
 document.addEventListener("keydown", (e) => {
@@ -425,6 +532,219 @@ document.addEventListener("keydown", (e) => {
     render();
   }
 });
+
+// =========== Aim line (seta de mira) ===========
+let aimLineEl = null;
+function removeAimLine() {
+  if (aimLineEl) { aimLineEl.remove(); aimLineEl = null; }
+}
+document.addEventListener("mousemove", (e) => {
+  mousePos = { x: e.clientX, y: e.clientY };
+  if (!attackingMode && !targetingMode) { removeAimLine(); return; }
+  drawAimLine();
+});
+function drawAimLine() {
+  let originEl = null;
+  if (attackingMode) {
+    originEl = document.querySelector(`.minion[data-minion-id='${attackingMode.attacker_id}']`);
+  } else if (targetingMode) {
+    // origem: hero do jogador (centro da tela, parte de baixo)
+    originEl = document.querySelector(`.hero[data-hero-owner='${myPid}'] .portrait-wrap`);
+  }
+  if (!originEl) { removeAimLine(); return; }
+  const r = originEl.getBoundingClientRect();
+  const x0 = r.left + r.width / 2;
+  const y0 = r.top + r.height / 2;
+  const dx = mousePos.x - x0;
+  const dy = mousePos.y - y0;
+  const len = Math.sqrt(dx*dx + dy*dy);
+  const ang = Math.atan2(dy, dx) * 180 / Math.PI;
+  if (!aimLineEl) {
+    aimLineEl = document.createElement("div");
+    aimLineEl.className = "aim-line";
+    document.body.appendChild(aimLineEl);
+  }
+  aimLineEl.style.left = x0 + "px";
+  aimLineEl.style.top = (y0 - 2) + "px";
+  aimLineEl.style.width = len + "px";
+  aimLineEl.style.transform = `rotate(${ang}deg)`;
+}
+
+// ============ ANIMAÇÕES baseadas no delta de estado ============
+function animateFromDelta(oldS, newS) {
+  // Indexa minions por instance_id pra comparar HP/atk
+  const oldByid = {};
+  const newByid = {};
+  for (const p of [oldS.you, oldS.opponent]) {
+    for (const m of p.board) oldByid[m.instance_id] = m;
+  }
+  for (const p of [newS.you, newS.opponent]) {
+    for (const m of p.board) newByid[m.instance_id] = m;
+  }
+
+  // Eventos novos (do log)
+  const oldLogLen = (oldS.log || []).length;
+  const newLogLen = (newS.log || []).length;
+  const newEvents = (newS.log || []).slice(oldLogLen);
+
+  // Para cada lacaio que sumiu (morreu), animar dying ANTES da rerenderização
+  const deadIds = Object.keys(oldByid).filter(id => !newByid[id]);
+  for (const id of deadIds) {
+    const el = document.querySelector(`.minion[data-minion-id='${id}']`);
+    if (el) {
+      el.classList.add("dying");
+      // detacha do fluxo pra render() não removê-lo na hora
+      const clone = el.cloneNode(true);
+      clone.style.position = "fixed";
+      const r = el.getBoundingClientRect();
+      clone.style.left = r.left + "px";
+      clone.style.top = r.top + "px";
+      clone.style.zIndex = 30;
+      document.getElementById("fx-layer").appendChild(clone);
+      clone.classList.add("dying");
+      setTimeout(() => clone.remove(), 600);
+    }
+  }
+
+  // Mudanças de HP / divine shield em lacaios que continuam
+  for (const id in newByid) {
+    const o = oldByid[id]; const n = newByid[id];
+    if (!o) continue;
+    if (n.health < o.health) {
+      const dmg = o.health - n.health;
+      queueShake(`.minion[data-minion-id='${id}']`, "dmg", dmg);
+    } else if (n.health > o.health) {
+      const heal = n.health - o.health;
+      queueShake(`.minion[data-minion-id='${id}']`, "heal", heal);
+    }
+    if (o.divine_shield && !n.divine_shield) {
+      queueShake(`.minion[data-minion-id='${id}']`, "shield", "✦");
+    }
+  }
+
+  // Mudança de HP em heróis
+  if (newS.you.hero_health < oldS.you.hero_health) {
+    queueShake(`.hero[data-hero-owner='${newS.you.player_id}']`, "dmg",
+               oldS.you.hero_health - newS.you.hero_health);
+  } else if (newS.you.hero_health > oldS.you.hero_health) {
+    queueShake(`.hero[data-hero-owner='${newS.you.player_id}']`, "heal",
+               newS.you.hero_health - oldS.you.hero_health);
+  }
+  if (newS.opponent.hero_health < oldS.opponent.hero_health) {
+    queueShake(`.hero[data-hero-owner='${newS.opponent.player_id}']`, "dmg",
+               oldS.opponent.hero_health - newS.opponent.hero_health);
+  } else if (newS.opponent.hero_health > oldS.opponent.hero_health) {
+    queueShake(`.hero[data-hero-owner='${newS.opponent.player_id}']`, "heal",
+               newS.opponent.hero_health - oldS.opponent.hero_health);
+  }
+
+  // Eventos de attack — animar movimento do atacante
+  for (const ev of newEvents) {
+    if (ev.type === "attack") {
+      // ev.attacker é id, ev.target pode ser id ou "hero:N"
+      animateAttack(ev.attacker, ev.target);
+    }
+    if (ev.type === "summon") {
+      // o lacaio recém-entrou — anima quando o render colocá-lo
+      const newMinionId = ev.minion?.instance_id;
+      if (newMinionId) {
+        // marca pra animar entering depois do render
+        setTimeout(() => {
+          const el = document.querySelector(`.minion[data-minion-id='${newMinionId}']`);
+          if (el) {
+            el.classList.add("entering");
+            setTimeout(() => el.classList.remove("entering"), 500);
+          }
+        }, 30);
+      }
+    }
+  }
+}
+
+// Adia animações até logo após o re-render (que apaga e recria os DOM nodes)
+let pendingAnims = [];
+function queueShake(selector, kind, value) {
+  pendingAnims.push({ selector, kind, value });
+}
+function flushPendingAnims() {
+  for (const a of pendingAnims) {
+    const el = document.querySelector(a.selector);
+    if (!el) continue;
+    if (a.kind === "dmg") {
+      el.classList.add("taking-damage");
+      setTimeout(() => el.classList.remove("taking-damage"), 550);
+      spawnFloatNum(el, "-" + a.value, "damage");
+      spawnSpark(el);
+    } else if (a.kind === "heal") {
+      spawnFloatNum(el, "+" + a.value, "heal");
+    } else if (a.kind === "shield") {
+      spawnFloatNum(el, a.value, "shield");
+    }
+  }
+  pendingAnims = [];
+}
+
+function spawnFloatNum(el, txt, kind) {
+  const r = el.getBoundingClientRect();
+  const fx = document.getElementById("fx-layer");
+  const f = document.createElement("div");
+  f.className = "float-num " + kind;
+  f.textContent = txt;
+  f.style.left = (r.left + r.width / 2 - 10) + "px";
+  f.style.top = (r.top + r.height / 2 - 14) + "px";
+  fx.appendChild(f);
+  setTimeout(() => f.remove(), 1100);
+}
+
+function spawnSpark(el) {
+  const r = el.getBoundingClientRect();
+  const fx = document.getElementById("fx-layer");
+  const s = document.createElement("div");
+  s.className = "spark-burst";
+  s.style.left = (r.left + r.width / 2 - 35) + "px";
+  s.style.top  = (r.top  + r.height / 2 - 35) + "px";
+  fx.appendChild(s);
+  setTimeout(() => s.remove(), 460);
+}
+
+// Anima o ATAQUE: o atacante "salta" em direção ao alvo e volta
+function animateAttack(attackerId, targetId) {
+  // Espera o re-render colocar o atacante no DOM novamente
+  setTimeout(() => {
+    const atkEl = document.querySelector(`.minion[data-minion-id='${attackerId}']`);
+    if (!atkEl) return;
+    let tgtEl;
+    if (typeof targetId === "string" && targetId.startsWith("hero:")) {
+      const pid = targetId.split(":")[1];
+      tgtEl = document.querySelector(`.hero[data-hero-owner='${pid}']`);
+    } else {
+      tgtEl = document.querySelector(`.minion[data-minion-id='${targetId}']`);
+    }
+    if (!tgtEl) return;
+
+    const ar = atkEl.getBoundingClientRect();
+    const tr = tgtEl.getBoundingClientRect();
+    const dy = (tr.top + tr.height/2) - (ar.top + ar.height/2);
+    const dx = (tr.left + tr.width/2) - (ar.left + ar.width/2);
+
+    if (Math.abs(dy) > Math.abs(dx)) {
+      atkEl.classList.add(dy < 0 ? "attacking-up" : "attacking-down");
+    } else {
+      atkEl.classList.add(dx < 0 ? "attacking-left" : "attacking-right");
+    }
+    setTimeout(() => {
+      atkEl.classList.remove("attacking-up", "attacking-down", "attacking-left", "attacking-right");
+    }, 470);
+  }, 30);
+}
+
+// Após cada render, dispara animações pendentes
+const originalRender = render;
+render = function() {
+  originalRender();
+  // RAF garante que o DOM já foi pintado
+  requestAnimationFrame(() => flushPendingAnims());
+};
 
 // ============ Log ============
 function renderLog() {
@@ -446,7 +766,7 @@ function formatEvent(ev) {
     case "turn_start": return `--- Turno ${ev.turn} (P${ev.player}) ---`;
     case "play_card": return `P${ev.player} jogou ${ev.card_name} (${ev.cost})`;
     case "summon": return `→ Surgiu ${ev.minion?.name || "?"}`;
-    case "attack": return `Ataque: ${ev.attacker} → ${ev.target}`;
+    case "attack": return `Ataque ${ev.attacker} → ${ev.target}`;
     case "damage": return `${ev.amount} de dano em ${ev.target_kind}`;
     case "heal": return `+${ev.amount} de cura`;
     case "death": return `☠ Lacaio morreu`;
@@ -457,6 +777,7 @@ function formatEvent(ev) {
     case "divine_shield_break": return `Escudo Divino quebrado`;
     case "silence": return `Silenciado`;
     case "concede": return `P${ev.player} se rendeu`;
+    case "no_targets_available": return `${ev.card_name}: sem alvos válidos`;
     case "game_end": return `=== Fim de jogo. Vencedor: P${ev.winner} ===`;
     case "unimplemented_action": return `[!] efeito não implementado: ${ev.action}`;
     default: return JSON.stringify(ev);
@@ -485,7 +806,7 @@ function renderEndOverlay() {
 }
 
 // ============ Init ============
-loadCards().then(connect);
+Promise.all([loadCards(), loadCardImages()]).then(connect);
 </script>
 </body>
 </html>

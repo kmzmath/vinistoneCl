@@ -274,3 +274,76 @@ def test_partida_simulada_nao_quebra():
                         break
         engine.end_turn(state, pid)
     assert state.event_log
+
+
+def test_battlecry_sem_alvo_valido_joga_sem_alvo():
+    """Carta com battlecry CHOSEN FRIENDLY_MINION deve poder ser jogada sem alvo
+    quando não há lacaios aliados em campo. O efeito vira no-op, mas a carta
+    entra normalmente em campo e a mana é gasta.
+    """
+    # Encontra uma carta com effect ON_PLAY + target.mode CHOSEN + valid FRIENDLY_MINION
+    target_card = None
+    for c in all_cards():
+        for ef in c.get("effects") or []:
+            if ef.get("trigger") != "ON_PLAY":
+                continue
+            tgt = ef.get("target") or {}
+            if tgt.get("mode") == "CHOSEN":
+                valid = tgt.get("valid") or []
+                if "FRIENDLY_MINION" in valid or "OTHER_FRIENDLY_MINION" in valid:
+                    target_card = c
+                    break
+        if target_card:
+            break
+    assert target_card is not None, "esperava existir ao menos uma carta com battlecry de FRIENDLY_MINION"
+
+    cid = target_card["id"]
+    state = engine.new_game("A", [cid] * 30, "B", [cid] * 30, seed=1)
+    engine.confirm_mulligan(state, 0, [])
+    engine.confirm_mulligan(state, 1, [])
+
+    pid = state.current_player
+    p = state.players[pid]
+    # Garante campo vazio (sem aliados pra afetar)
+    p.board = []
+
+    target_hand = next((h for h in p.hand if h.card_id == cid), None)
+    assert target_hand is not None
+    cost = target_card.get("cost", 0)
+    if p.mana < cost:
+        # se a carta custa mais do que 1, pula turnos pra ter mana
+        while p.mana < cost and state.phase == "PLAYING":
+            engine.end_turn(state, state.current_player)
+            if state.current_player == pid:
+                p.board = []  # mantém vazio
+
+    # Joga sem alvo — deve funcionar agora
+    ok, msg = engine.play_card(state, pid, target_hand.instance_id, chosen_target=None)
+    assert ok, f"esperava sucesso, falhou: {msg}"
+    # se for MINION, agora há 1 lacaio em campo
+    if target_card.get("type") == "MINION":
+        assert len(p.board) == 1
+    # Evento de no_targets_available foi logado
+    no_target_evs = [e for e in state.event_log if e.get("type") == "no_targets_available"]
+    assert len(no_target_evs) >= 1
+
+
+def test_minion_to_dict_inclui_can_attack_e_keywords():
+    """Cliente precisa de can_attack e keywords pra renderizar visuais."""
+    state = _new_match()
+    pid = state.current_player
+    m = _force_minion(state, pid, attack=2, health=3, ready=True,
+                      tags=["TAUNT", "DIVINE_SHIELD", "POISONOUS"],
+                      divine_shield=True)
+    d = m.to_dict()
+    assert "can_attack" in d
+    assert "can_attack_hero" in d
+    assert "keywords" in d
+    assert d["can_attack"] is True
+    assert "TAUNT" in d["keywords"]
+    assert "DIVINE_SHIELD" in d["keywords"]
+    assert "POISONOUS" in d["keywords"]
+    # Quando silenciado, keywords vira []
+    m.silenced = True
+    d2 = m.to_dict()
+    assert d2["keywords"] == []

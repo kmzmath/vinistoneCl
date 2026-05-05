@@ -81,7 +81,19 @@ class Minion:
             "divine_shield": self.divine_shield,
             "frozen": self.frozen,
             "silenced": self.silenced,
+            "immune": self.immune,
+            "cant_attack": self.cant_attack,
             "owner": self.owner,
+            # Calculados — cliente usa pra decidir quando mostrar borda verde "pode atacar"
+            "can_attack": self.can_attack(),
+            "can_attack_hero": self.can_attack_hero(),
+            # Lista de keywords ativas (visíveis), considerando silence
+            "keywords": [] if self.silenced else [
+                t for t in self.tags
+                if t in ("TAUNT", "DIVINE_SHIELD", "STEALTH", "LIFESTEAL",
+                         "POISONOUS", "WINDFURY", "CHARGE", "RUSH",
+                         "DEATHRATTLE", "BATTLECRY")
+            ],
         }
 
 

@@ -169,6 +169,27 @@ def list_cards():
     return all_cards()
 
 
+@app.get("/api/card-images")
+def list_card_images():
+    """Lista quais cartas têm imagem em /static/cards/. Cliente usa pra escolher
+    entre mostrar a foto ou o fallback colorido — assim evitamos um monte de
+    404 no console.
+    """
+    images_dir = STATIC_DIR / "cards"
+    available: dict[str, str] = {}  # card_id -> "url"
+    if images_dir.exists():
+        for f in images_dir.iterdir():
+            if f.is_file() and f.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+                available[f.stem] = f"/static/cards/{f.name}"
+    heroes_dir = STATIC_DIR / "heroes"
+    hero_avatars: dict[str, str] = {}
+    if heroes_dir.exists():
+        for f in heroes_dir.iterdir():
+            if f.is_file() and f.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+                hero_avatars[f.stem.lower()] = f"/static/heroes/{f.name}"
+    return {"cards": available, "heroes": hero_avatars}
+
+
 # ============================ Decks ============================
 def validate_deck(card_ids: list[str]) -> Optional[str]:
     """Retorna mensagem de erro ou None se OK."""
